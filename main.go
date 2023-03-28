@@ -3,11 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	srand "crypto/rand"
+	"crypto/rsa"
 	"encoding/binary"
-	"golang.org/x/term"
 	"io"
+	"math/big"
 	"math/rand"
 	"syscall"
+
+	"golang.org/x/term"
 
 	_ "embed"
 	"encoding/hex"
@@ -32,6 +38,8 @@ var (
 	quitChan  chan struct{}
 	session   *smb.Connection
 	bind      *dcerpc.ServiceBind
+    enc       *encryptor
+    //decryptor cipher.BlockMode
 )
 
 func signalHandler(input chan os.Signal) {
@@ -121,7 +129,7 @@ func (self *process) Marshal() []byte {
 	binary.Write(w, binary.LittleEndian, uniHostname)
 	offset := len(uniHostname)*2 + 8
 	// Add padding so next item (process path) is written at offset 0x210
-	w.Write(make([]byte, 0x210-offset))
+	w.Write(make([]byte, 0x210 - offset))
 	offset = 0x210
 
 	// Encode procPath
@@ -371,6 +379,62 @@ func uploadServiceBinary(name string) (err error) {
 	return
 }
 
+func copyStdinEncrypted(dst *smb.File, src io.Reader) (written int64, err error) {
+	log.Debug("copyStdinEncrypted(): Enter")
+	scanner := bufio.NewScanner(src)
+	var input string
+	defer log.Debug("copyStdinEncrypted(): Exit")
+
+	/* The Psexesvc binary appears to only read one byte per message on the pipe
+	   so if I send a full command with line break over the stdinpipe in one message
+	   to cmd I get back the response "More?". Only if I send one write request for each
+	   byte of the input it seems to work correctly. */
+    ciphertext := []byte{}
+    n := 0
+ScanLoop:
+	for scanner.Scan() {
+		input = scanner.Text()
+		input += "\r\n"
+		for _, b := range input {
+            // First we need to encrypt every single char written as input as its own ciphertext...
+            ciphertext, err = enc.encrypt([]byte{byte(b)})
+            if err != nil {
+                break ScanLoop
+            }
+
+            // First write size of ciphertext
+            sizeBuf := make([]byte, 4)
+            binary.LittleEndian.PutUint32(sizeBuf, uint32(len(ciphertext)))
+            n, err = dst.WriteFile(sizeBuf, 0)
+            if err != nil {
+                break ScanLoop
+            }
+			written += int64(n)
+            // Write actual encrypted data
+            n, err = dst.WriteFile(ciphertext, 0)
+			//n, ew := dst.WriteFile([]byte{byte(b)}, 0)
+			written += int64(n)
+			if err != nil {
+				break ScanLoop
+			}
+			if n != len(ciphertext) {
+				err = fmt.Errorf("short write")
+				break ScanLoop
+			}
+		}
+	}
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	err = scanner.Err()
+	if err != nil {
+		log.Errorln(err)
+	}
+	return
+}
+
+
 func copyStdin(dst *smb.File, src io.Reader) (written int64, err error) {
 	log.Debug("copyStdin(): Enter")
 	scanner := bufio.NewScanner(src)
@@ -413,6 +477,94 @@ type stream struct {
 	find      []byte
 	replace   []byte
 	closeChan chan struct{}
+}
+
+func (self *stream) copyReplaceEncrypted(dst io.Writer, src *smb.File) (written int64, err error) {
+	log.Debug("copyReplaceEncrypted(): Enter")
+	defer log.Debug("copyReplaceEncrypted(): Exit")
+
+    sizeBuf := make([]byte, 4)
+    size := 0
+	var buf []byte 
+CopyLoop:
+	for {
+		time.Sleep(time.Millisecond * 5)
+		nr, er := src.ReadFile(sizeBuf, 0)
+        /*
+        if readSize == 0, check for errors
+        if readBuf == 0, check for errors
+        1. Read size into buff
+        2. Read number of bytes specified in size buf
+        3. Decrypt bytes
+        4. Replace if applicable
+        5. Return
+        If error during any of the read steps, check for quit, exit etc.
+        */
+		if nr > 0 {
+            size = int(binary.LittleEndian.Uint32(sizeBuf))
+            if size == 0 {
+                log.Errorln("Read 4 bytes for size and got a size of 0")
+                continue
+            }
+            buf = make([]byte, size)
+            nr, er = src.ReadFile(buf, 0)
+            if nr > 0 {
+                // Check if using encryption
+                plaintext, ed := enc.decrypt(buf)
+                if ed != nil {
+                    log.Errorln(ed)
+                    err = ed
+                    break
+                }
+			    if len(self.find) > 0 {
+			    	plaintext = bytes.ReplaceAll(plaintext, self.find, self.replace)
+			    }
+                nr = len(plaintext)
+
+			    //log.Debugf("copyReplace: Writing bytes: '%s' ending with: %x\n", buf[0:nr], buf[nr-2:nr])
+			    nw, ew := dst.Write(plaintext)
+			    if nw < 0 || nr < nw {
+			    	nw = 0
+			    	if ew == nil {
+			    		ew = fmt.Errorf("invalid write result")
+			    	}
+			    }
+			    written += int64(nw)
+			    if ew != nil {
+			    	err = ew
+			    	break
+			    }
+			    if nr != nw {
+			    	err = fmt.Errorf("short write")
+			    	break
+			    }
+
+            }
+		}
+		if er != nil {
+			if er == smb.FsctlStatusMap[smb.FsctlStatusPipeDisconnected] {
+				break CopyLoop
+			} else if er == io.EOF {
+				continue
+			} else {
+				select {
+				case <-quitChan:
+					break CopyLoop
+				default:
+					err = er
+					break CopyLoop
+					//if _, ok := src.(net.Conn); ok {
+					//	break CopyLoop
+					//}
+				}
+			}
+		}
+	}
+	close(self.closeChan)
+	if err != nil {
+		log.Debugf("copyReplace exit with error: %v for replace value %x\n", err, self.replace)
+	}
+	return written, err
 }
 
 func (self *stream) copyReplace(dst io.Writer, src *smb.File) (written int64, err error) {
@@ -473,6 +625,515 @@ CopyLoop:
 		log.Debugf("copyReplace exit with error: %v for replace value %x\n", err, self.replace)
 	}
 	return written, err
+}
+
+type SimpleBlob struct {
+    BlobHeader
+    algid       uint32
+    blob        []byte
+}
+
+type BlobHeader struct {
+    bType       byte
+    bVersion    byte
+    reserved    uint16
+    keyAlg      uint32
+}
+
+type RSAPubKey struct {
+    magic       uint32
+    bitlen      uint32
+    pubexp      uint32
+}
+
+type PublicKeyBlob struct {
+    BlobHeader 
+    RSAPubKey
+    modulus         []byte
+}
+
+func (self *SimpleBlob) Marshal() ([]byte, error) {
+    w := bytes.NewBuffer(make([]byte, 0))
+    w.WriteByte(self.BlobHeader.bType)
+    w.WriteByte(self.BlobHeader.bVersion)
+    binary.Write(w, binary.LittleEndian, self.BlobHeader.reserved)
+    binary.Write(w, binary.LittleEndian, self.BlobHeader.keyAlg)
+    binary.Write(w, binary.LittleEndian, self.algid)
+    binary.Write(w, binary.LittleEndian, self.blob)
+    return w.Bytes(), nil
+}
+
+func reverse(a []byte) {
+    for i, j := 0, len(a)-1; i < j; i, j = i+1, j-1 {
+	    a[i], a[j] = a[j], a[i]
+	}
+    return
+}
+
+//NOTE Something is incorrect here. Either public key parsing, encryption of session key, or representation of SIMPLEBLOB that is returned
+func testEncrypt(keyBlob []byte) (sessionKey, blob []byte, err error) {
+    pb := PublicKeyBlob{
+            BlobHeader: BlobHeader{
+            bType: keyBlob[0],
+            bVersion: keyBlob[1],
+            keyAlg: binary.LittleEndian.Uint32(keyBlob[4:]),
+        },
+        RSAPubKey: RSAPubKey{
+            magic: binary.LittleEndian.Uint32(keyBlob[8:]),
+            bitlen: binary.LittleEndian.Uint32(keyBlob[12:]),
+            pubexp: binary.LittleEndian.Uint32(keyBlob[16:]),
+        },
+    }
+    keylen := pb.bitlen/8
+
+    modulusBytes := make([]byte, keylen)
+    copy(modulusBytes, keyBlob[20:20+keylen])
+    reverse(modulusBytes)
+    modulus := big.NewInt(0).SetBytes(modulusBytes)
+
+    //pb.modulus = keyBlob[20:20+keylen]
+    //fmt.Printf("type: %d, Version: %d, keyAlg: 0x%x, magic: %x, bitlen: %d, pubexp: %d, modulus: %x\n", pb.bType, pb.bVersion, pb.keyAlg, pb.magic, pb.bitlen, pb.pubexp, pb.modulus)//, keySize, keyBlob[12:])
+    pubkey := rsa.PublicKey{
+        E: int(pb.pubexp),
+        //N: big.NewInt(0).SetBytes(pb.modulus),
+        N: modulus,
+    }
+    //fmt.Printf("pubkey.Size(): %d, pubkey.modulus: %d, pb.modulus: %d\n", pubkey.Size(), pubkey.N, pb.modulus)
+    //fmt.Printf("pubkey bitlen: %d\n", pubkey.N.BitLen())
+
+    sessionKey = make([]byte, 32)
+    _, err = rand.Read(sessionKey)
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+
+    //msgLen := len(sessionKey)
+    ////fmt.Printf("pubkey.Size(): %d\n", pubkey.Size())
+    ////step := pubkey.Size() - 2*sha256.New().Size() - 2
+    //step := 128 - 2*sha256.New().Size() - 2
+    //var encryptedBytes []byte
+
+    //for start := 0; start < msgLen; start += step {
+    //    finish := start + step
+    //    if finish > msgLen {
+    //        finish = msgLen
+    //    }
+
+    //    //fmt.Printf("start: %d, step: %d, finish: %d\n", start, step, finish)
+
+    //    encryptedBlockBytes, err := rsa.EncryptOAEP(sha256.New(), srand.Reader, &pubkey, sessionKey[start:finish], []byte{})
+    //    if err != nil {
+    //        fmt.Println(err)
+    //        return nil, nil, err
+    //    }
+
+    //    encryptedBytes = append(encryptedBytes, encryptedBlockBytes...)
+    //}
+    ////fmt.Printf("Ciphertext: %x\n", ciphertext)
+
+    encryptedBytes, err := rsa.EncryptPKCS1v15(srand.Reader, &pubkey, sessionKey)
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+    reverse(encryptedBytes)
+
+    sblob := SimpleBlob{
+        BlobHeader: BlobHeader{
+            bType: 1,
+            bVersion: 2,
+            keyAlg: 0x6610, // Algorithm of session key or of pubkey encryption?
+        },
+        algid: 0xa400,
+        blob: encryptedBytes,
+    }
+    blob, _ = sblob.Marshal()
+
+    return 
+}
+
+func padd(data []byte, blocksize int) []byte {
+    dlen := len(data)
+    var pad []byte
+    diff := dlen % blocksize
+    if diff == 0 {
+        // Add extra block
+        pad = make([]byte, blocksize)
+        for i:= 0; i<blocksize; i++ {
+            pad[i] = byte(blocksize)
+        }
+    } else {
+        paddlen := blocksize - diff
+        pad = make([]byte, paddlen)
+        for i:= 0; i<paddlen; i++ {
+            pad[i] = byte(paddlen)
+        }
+    }
+
+    return append(data, pad...)
+}
+
+func unpadd(data []byte, blocksize int) ([]byte, error) {
+    dlen := len(data)
+    if dlen > 0 {
+        if dlen % blocksize != 0 {
+            err := fmt.Errorf("Datalen is not a multiple of the blocksize")
+            fmt.Println(err)
+            return nil, err
+        }
+
+        if data[dlen-1] > byte(blocksize) {
+            err := fmt.Errorf("Invalid or missing padding")
+            fmt.Println(err)
+            return nil, err
+        }
+        padlen := data[dlen-1]
+        for i:= dlen-1; i>dlen-int(padlen)-1; i-- {
+            if data[i] != padlen {
+                err := fmt.Errorf("Invalid or missing padding")
+                fmt.Println(err)
+                return nil, err
+            }
+        }
+        unpadded := make([]byte, len(data)-int(padlen))
+        copy(unpadded, data[:len(unpadded)])
+        //fmt.Printf("data before:\n%x\ndata after padd removed:\n%x\n", data, data[:len(data)-int(padlen)])
+        //return data[:len(data)-int(padlen)], nil
+        return unpadded, nil
+    }
+    return nil, fmt.Errorf("No data to unpadd")
+}
+
+type encryptor struct {
+    //d   cipher.BlockMode
+    //e   cipher.BlockMode
+    block cipher.Block
+    key []byte
+}
+
+func newEncryptor(sessionKey []byte) (*encryptor, error) {
+    var err error
+    enc := &encryptor{}
+    enc.block, err = aes.NewCipher(sessionKey)
+    if err != nil {
+        fmt.Println(err)
+        return nil, err
+    }
+    // CBC by default in microsoft CSP
+    //enc.e = cipher.NewCBCEncrypter(block, make([]byte, block.BlockSize())) // What is default IV length?
+    //enc.d = cipher.NewCBCDecrypter(block, make([]byte, block.BlockSize())) // What is default IV length?
+    enc.key = make([]byte, len(sessionKey))
+    copy(enc.key, sessionKey)
+    return enc, nil
+}
+
+func (self *encryptor) encrypt(data []byte) (ciphertext []byte, err error) {
+    // Handle padding:
+    e := cipher.NewCBCEncrypter(self.block, make([]byte, self.block.BlockSize()))
+    plaintext := padd(data, e.BlockSize())
+    ciphertext = make([]byte, len(plaintext))
+
+    // encrypt
+    e.CryptBlocks(ciphertext, plaintext)
+    return
+}
+
+func (self *encryptor) decrypt(data []byte) (plaintext []byte, err error) {
+
+    d := cipher.NewCBCDecrypter(self.block, make([]byte, self.block.BlockSize()))
+    plaintext = make([]byte, len(data))
+    // decrypt
+    d.CryptBlocks(plaintext, data)
+
+    // Handle padding:
+    plaintext, err = unpadd(plaintext, d.BlockSize())
+    return
+}
+
+func testNew() {
+    //For newer version
+	share := "IPC$"
+	createOpts := smb.NewCreateReqOpts()
+	createOpts.DesiredAccess |= smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes
+	createOpts.ShareAccess |= smb.FileShareDelete
+	createOpts.CreateOpts |= smb.FileSynchronousIONonAlert
+
+	f2, err := session.OpenFileExt(share, "PSEXESVC", createOpts)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	defer f2.CloseFile()
+
+    // Send version
+    buf := make([]byte, 16)
+    buf[0] = 0xc8
+
+     ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
+     if err != nil {
+     	return
+     }
+    ioCtlReq.MaxOutputResponse = 16
+
+     // Send SMB IoCTL Request
+     ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
+     //_, err = f2.WriteIoCtlReq(ioCtlReq)
+     if err != nil {
+        log.Errorln(err)
+     	return
+     }
+     if ioCtlRes.Buffer[0] != 0xc8 {
+         fmt.Println("invalid version received %x\n", ioCtlRes.Buffer[0])
+         return
+     }
+    // Check result header for errors?
+
+    // Read buffer length
+    readBuf := make([]byte, 4)
+    _, err = f2.ReadFile(readBuf, 0)
+    if err != nil {
+        log.Errorln(err)
+        return
+    }
+    buffLen := binary.LittleEndian.Uint32(readBuf)
+    fmt.Printf("Server is sending %d bytes\n", buffLen)
+    readBuf = make([]byte, buffLen)
+    _, err = f2.ReadFile(readBuf, 0)
+    if err != nil {
+        log.Errorln(err)
+        return
+    }
+    // Should expect to get CALG_RSA_KEYX algorithm specified by 0xa400 after type and version of 2 bytes  + 2 bytes reserved
+    //fmt.Printf("received \n%v\n", hex.Dump(readBuf))
+    //fmt.Printf("received \n%s\n", readBuf)
+    //fmt.Printf("received \n%x\n", readBuf)
+    fmt.Println("Trying to generate a session key and encrypt with received public key")
+    sessionKey, returnBlob, err := testEncrypt(readBuf)
+
+    enc, err = newEncryptor(sessionKey)
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+
+    fmt.Printf("Sending size of SIMPLEBLOB: %d\n", len(returnBlob))
+    writeBuf := make([]byte, 0, 4)
+    writeBuf = binary.LittleEndian.AppendUint32(writeBuf, uint32(len(returnBlob)))
+
+    // Send size of returnBlob
+    n, err := f2.WriteFile(writeBuf, 0)
+    if err != nil {
+        log.Errorln(err)
+        return
+    }
+    if n != 4 {
+        log.Errorln("Failed to send size of returnBlob")
+        return
+    }
+
+    fmt.Println("Sending SIMPLEBLOB")
+    // Send returnBlob
+    n, err = f2.WriteFile(returnBlob, 0)
+    if err != nil {
+        log.Errorln(err)
+        return
+    }
+    if n != len(returnBlob) {
+        log.Errorln("Failed to send returnblob")
+        return
+    }
+
+    fmt.Println("Generating process blob")
+
+    //fmt.Println("Done")
+    //fmt.Printf("sessionKey: %x\n", sessionKey)
+
+	rand.Seed(time.Now().Unix())
+
+	procId := uint32(rand.Intn(10000)) // Try to limit the range of numbers
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+
+	hostId := fmt.Sprintf("DESKTOP-%s", GetPsuedoRandString(7))
+
+	proc := process{
+		size:     19032,
+		pid:      procId,
+		hostname: hostId,
+        workDir:  "C:\\Windows",
+		isSystem: false,
+		username: "Administrator",
+		password: "asdqwe123",
+	}
+
+	//cmdParts := strings.Split("ipconfig", " ")
+	cmdParts := strings.Split("cmd", " ")
+	proc.procPath = cmdParts[0]
+	if len(cmdParts) > 1 {
+		proc.procArgs = strings.Join(cmdParts[1:], " ")
+	}
+
+    buf, err = enc.encrypt(proc.Marshal())
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+    // Send size of command
+    n, err = f2.WriteFile(binary.LittleEndian.AppendUint32(make([]byte, 0), uint32(len(buf))), 0)
+	if err != nil {
+        log.Errorln("Failed to send size of command")
+		log.Errorln(err)
+		return
+	}
+    if n != 4 {
+        log.Errorln("Failed to send size of encrypted PROC")
+        return
+    }
+
+	n, err = f2.WriteFile(buf, 0)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	if n != len(buf) {
+		log.Errorln("Did not write entire encrypted proc buffer")
+		return
+	}
+
+	pipeCreateOpts := smb.NewCreateReqOpts()
+	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
+	pipeCreateOpts.ShareAccess |= smb.FileShareDelete
+	pipeCreateOpts.CreateOpts |= smb.FileSynchronousIONonAlert
+
+	pipeStdinReq := PipeWaitReq{
+		timeoutSpec: false,
+		timeout:     0x8000000000000000,
+		name:        fmt.Sprintf("%s-%s-%d-stdin", "PSEXESVC", proc.hostname, proc.pid),
+	}
+	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdinReq.Marshal())
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	ioCtlReq.MaxOutputResponse = 0
+	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
+	if err != nil { //NOTE Might be trouble with double close if I use this same method for STDERR
+		log.Errorln(err)
+		return
+	}
+	if ioCtlRes.Header.Status != 0 {
+		log.Errorln("Waiting for pipe failed")
+		return
+	}
+	fStdin, err := session.OpenFileExt(share, pipeStdinReq.name, pipeCreateOpts)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	defer fStdin.CloseFile()
+
+	// Modify options for stdout and stderr pipes
+	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileReadData | smb.FAccMaskFileReadEA | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
+
+	pipeStdoutReq := PipeWaitReq{
+		timeoutSpec: false,
+		timeout:     0x8000000000000000,
+		name:        fmt.Sprintf("%s-%s-%d-stdout", "PSEXESVC", proc.hostname, proc.pid),
+	}
+	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdoutReq.Marshal())
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	ioCtlReq.MaxOutputResponse = 0
+	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	if ioCtlRes.Header.Status != 0 {
+		log.Errorln("Waiting for pipe failed")
+		return
+	}
+	fStdout, err := session.OpenFileExt(share, pipeStdoutReq.name, pipeCreateOpts)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	defer fStdout.CloseFile()
+
+	pipeStderrReq := PipeWaitReq{
+		timeoutSpec: false,
+		timeout:     0x8000000000000000,
+		name:        fmt.Sprintf("%s-%s-%d-stderr", "PSEXESVC", proc.hostname, proc.pid),
+	}
+	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStderrReq.Marshal())
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	ioCtlReq.MaxOutputResponse = 0
+	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	if ioCtlRes.Header.Status != 0 {
+		log.Errorln("Waiting for pipe failed")
+		return
+	}
+
+	fStderr, err := session.OpenFileExt(share, pipeStderrReq.name, pipeCreateOpts)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	defer fStderr.CloseFile()
+
+	//7. Continuously read from stdout-pipe until pipe disconnect error.
+	readBuf = make([]byte, 65536)
+	stdoutStream := &stream{
+		closeChan: make(chan struct{}),
+	}
+	stderrStream := &stream{
+		closeChan: make(chan struct{}),
+	}
+    log.Noticef("SessionKey: %x\n", enc.key)
+	go stdoutStream.copyReplaceEncrypted(os.Stdout, fStdout)
+	go stderrStream.copyReplaceEncrypted(os.Stderr, fStderr)
+	go copyStdinEncrypted(fStdin, os.Stdin)
+	select {
+	case <-quitChan:
+	case <-stdoutStream.closeChan:
+		// Wait for both streams to finish
+		<-stderrStream.closeChan
+	case <-stderrStream.closeChan:
+		// Wait for both streams to finish
+		<-stdoutStream.closeChan
+	}
+	//8. Close all pipes
+	fStdin.CloseFile()
+	fStdout.CloseFile()
+	fStderr.CloseFile()
+	//9. Read 19040 bytes from PSEXESVC pipe
+	readBuf = make([]byte, 19040)
+	f2.ReadFile(readBuf, 0)
+	//10. Close PSEXESVC pipe
+	f2.CloseFile()
+
+
+
+    //buf = make([]byte, 4)
+    //binary.LittleEndian.PutUint32(buf, 19040) // Size of key
+    //_, err = f2.WriteFile(buf, 0)
+
+    return
 }
 
 func main() {
@@ -594,6 +1255,8 @@ func main() {
 		return
 	}
 	defer session.TreeDisconnect(share)
+    testNew()
+    return
 	svcctl, err := session.OpenFile(share, "svcctl")
 	if err != nil {
 		log.Errorln(err)
@@ -804,9 +1467,16 @@ func main() {
 	stderrStream := &stream{
 		closeChan: make(chan struct{}),
 	}
-	go stdoutStream.copyReplace(os.Stdout, fStdout)
-	go stderrStream.copyReplace(os.Stderr, fStderr)
-	go copyStdin(fStdin, os.Stdin)
+    if enc != nil {
+        log.Noticef("SessionKey: %x\n", enc.key)
+	    go stdoutStream.copyReplaceEncrypted(os.Stdout, fStdout)
+	    go stderrStream.copyReplaceEncrypted(os.Stderr, fStderr)
+	    go copyStdin(fStdin, os.Stdin)
+    } else {
+	    go stdoutStream.copyReplace(os.Stdout, fStdout)
+	    go stderrStream.copyReplace(os.Stderr, fStderr)
+	    go copyStdin(fStdin, os.Stdin)
+    }
 	select {
 	case <-quitChan:
 	case <-stdoutStream.closeChan:
@@ -826,28 +1496,4 @@ func main() {
 	//10. Close PSEXESVC pipe
 	f2.CloseFile()
 
-	// For newer version
-	//
-	//	   // Send version
-	//	   buf := make([]byte, 16)
-	//	   buf[0] = 0xc8
-	//
-	//		ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
-	//		if err != nil {
-	//			return
-	//		}
-	//	   ioCtlReq.MaxOutputResponse = 16
-	//
-	//		// Send SMB IoCTL Request
-	//		//ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
-	//		_, err = f2.WriteIoCtlReq(ioCtlReq)
-	//		if err != nil {
-	//	       log.Errorln(err)
-	//			return
-	//		}
-	//	   // Check result header for errors?
-	//
-	//	   buf = make([]byte, 4)
-	//	   binary.LittleEndian.PutUint32(buf, 19040) // Size of key
-	//	   _, err = f2.WriteFile(buf, 0)
 }
