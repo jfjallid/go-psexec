@@ -1,18 +1,18 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	srand "crypto/rand"
 	"crypto/rsa"
 	"encoding/binary"
-	"io"
 	"math/big"
 	"math/rand"
 	"syscall"
+	"time"
 
+	"golang.org/x/net/proxy"
 	"golang.org/x/term"
 
 	_ "embed"
@@ -21,26 +21,42 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	rundebug "runtime/debug"
 	"strings"
-	"time"
-	"unicode/utf16"
 
 	"github.com/jfjallid/go-smb/smb"
 	"github.com/jfjallid/go-smb/smb/dcerpc"
-	log "github.com/jfjallid/golog"
+	"github.com/jfjallid/go-smb/spnego"
+	"github.com/jfjallid/golog"
 )
 
-//go:embed psexesvc2.1.exe
+//go:embed psexesvc2.2.exe
 var psexecbytes []byte
+var log = golog.Get("")
 
 var (
 	lastCtrlC int64 = 0
 	quitChan  chan struct{}
 	session   *smb.Connection
 	bind      *dcerpc.ServiceBind
-    enc       *encryptor
-    //decryptor cipher.BlockMode
+	enc       *encryptor
+	//features = make(map[byte]interface{})
+	release string = "0.1.0"
 )
+
+func isFlagSet(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+//func init() {
+//    features[0xc8] = createPubkeyCallback
+//}
 
 func signalHandler(input chan os.Signal) {
 	for sig := range input {
@@ -60,207 +76,61 @@ func signalHandler(input chan os.Signal) {
 	}
 }
 
-// Perhaps this belongs in the SMB library?
-type PipeWaitReq struct {
-	timeout     uint64
-	nameLen     uint32
-	timeoutSpec bool
-	padding     byte
-	name        string
-}
-
-func (self *PipeWaitReq) Marshal() []byte {
-	w := bytes.NewBuffer(make([]byte, 0))
-	binary.Write(w, binary.LittleEndian, self.timeout)
-
-	uniName := utf16.Encode([]rune(self.name))
-	binary.Write(w, binary.LittleEndian, uint32(len(uniName)*2))
-
-	if self.timeoutSpec {
-		w.WriteByte(1)
-	} else {
-		w.WriteByte(0)
-	}
-
-	// Encode padding
-	w.WriteByte(0)
-
-	// Encode name as UTF16
-	binary.Write(w, binary.LittleEndian, uniName)
-
-	return w.Bytes()
-}
-
-// From stackoverflow
-// https://stackoverflow.com/questions/22892120/how-to-generate-a-random-string-of-a-fixed-length-in-go
-const letterBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-// Non-PRNG used here
-// This is only used for avoiding duplicate identifiers
-func GetPsuedoRandString(n int) string {
-	b := make([]byte, n)
-	for i := range b {
-
-		b[i] = letterBytes[rand.Int63()%int64(len(letterBytes))]
-	}
-	return string(b)
-}
-
-type process struct {
-	size              uint32
-	pid               uint32
-	hostname          string // UTF-16 encoded hostname
-	procPath          string // Allocated 512 bytes for this
-	procArgs          string // Allocated 512 bytes for this
-	workDir           string // Allocated 512 bytes for this
-	isSystem          bool
-	desktop           byte // 0 (unknown what this is)
-	impersonateclient bool // Not used
-	username          string
-	password          string
-}
-
-func (self *process) Marshal() []byte {
-	w := bytes.NewBuffer(make([]byte, 0, self.size))
-	binary.Write(w, binary.LittleEndian, self.size)
-	binary.Write(w, binary.LittleEndian, self.pid)
-	// Encode hostname as UTF16 (512 bytes)
-	uniHostname := utf16.Encode([]rune(self.hostname))
-	binary.Write(w, binary.LittleEndian, uniHostname)
-	offset := len(uniHostname)*2 + 8
-	// Add padding so next item (process path) is written at offset 0x210
-	w.Write(make([]byte, 0x210 - offset))
-	offset = 0x210
-
-	// Encode procPath
-	uniProcessPath := utf16.Encode([]rune(self.procPath))
-	binary.Write(w, binary.LittleEndian, uniProcessPath)
-	paddLen := (256 - len(uniProcessPath)) * 2
-	w.Write(make([]byte, paddLen))
-	offset += 512
-
-	// Encode 8 byte padding or unknown value
-	w.Write(make([]byte, 8))
-	offset += 8
-
-	// Encode procArgs
-	uniProcessArgs := utf16.Encode([]rune(self.procArgs))
-	binary.Write(w, binary.LittleEndian, uniProcessArgs)
-	paddLen = (256 - len(uniProcessArgs)) * 2
-	w.Write(make([]byte, paddLen))
-	offset += 512
-
-	// Encode padding
-	paddLen = 0x4418 - offset
-	w.Write(make([]byte, paddLen))
-	offset = 0x4418
-
-	// Encode CurrentDir (begin at offset 0x4418)
-	uniWorkDir := utf16.Encode([]rune(self.workDir))
-	binary.Write(w, binary.LittleEndian, uniWorkDir)
-	paddLen = (256 - len(uniWorkDir)) * 2
-	w.Write(make([]byte, paddLen))
-	offset += 512
-
-	// Encode padding
-	w.Write(make([]byte, 8))
-
-	// Encode isSystem
-	if self.isSystem {
-		binary.Write(w, binary.LittleEndian, uint32(256)) // 00 01 00 00
-	} else {
-		binary.Write(w, binary.LittleEndian, uint32(16777216)) // 00 00 00 01
-	}
-
-	// Encode padding
-	w.Write(make([]byte, 12))
-	binary.Write(w, binary.LittleEndian, uint32(0xffffffff))
-	binary.Write(w, binary.LittleEndian, uint16(0x1))
-
-	// Encode username
-	uniUsername := utf16.Encode([]rune(self.username))
-	binary.Write(w, binary.LittleEndian, uniUsername)
-	paddLen = (256 - len(uniUsername)) * 2
-	w.Write(make([]byte, paddLen))
-	//offset += 512
-
-	// Encode padding
-	w.Write(make([]byte, 8))
-
-	// Encode password
-	uniPassword := utf16.Encode([]rune(self.password))
-	binary.Write(w, binary.LittleEndian, uniPassword)
-	paddLen = (256 - len(uniPassword)) * 2
-	w.Write(make([]byte, paddLen))
-	//offset += 512
-
-	// Encode padding
-	w.Write(make([]byte, 14))
-
-	// Encode unknown value of 1
-	binary.Write(w, binary.LittleEndian, uint32(1))
-
-	// Encode final padding or unknown value
-	w.Write(make([]byte, 8))
-
-	return w.Bytes()
-}
-
 /*
 1. Check if service exists and if it does, stop and remove it
 1.5 Open session, Tree connect IPC$, OpenFile svcctl, service bind. So check if bind is not nil
 2. Check if service binary exists on admin$ and if it does, remove it.
 2.5 Open session, Tree Connect ADMIN$, delete file
 */
-func cleanup(o smb.Options, serviceName, exePath string) (err error) {
+func doCleanup(serviceName, exePath string) (err error) {
 	// Probably contains some logic bugs and I should take a closer look to handle edge cases.
 	// If bind variable is populated, then session should be so too since the service binary
 	// is not uploaded and the service is not created until after this happens.
-	if bind != nil {
-		// 1
-		err = uninstallService(bind, serviceName)
-		if err != nil {
-			log.Errorln(err)
-			// Go on and try to remove the service binary
-		}
-		if session != nil {
-			err = session.DeleteFile("ADMIN$", fmt.Sprintf("%s.exe", exePath))
-			if err != nil {
-				log.Errorln(err)
-			}
-		}
-		return
-	}
+	//if bind != nil {
+	//	// 1
+	//	err = uninstallService(bind, serviceName)
+	//	if err != nil {
+	//		log.Errorln(err)
+	//		// Go on and try to remove the service binary
+	//	}
+	//	if session != nil {
+	//		err = session.DeleteFile("ADMIN$", fmt.Sprintf("%s.exe", exePath))
+	//		if err != nil {
+	//			log.Errorln(err)
+	//		}
+	//	}
+	//	return
+	//}
 
-	// Assume a standalone cleanup run
-	session, err = smb.NewConnection(o, false)
-	if err != nil {
-		log.Criticalln(err)
-		return
-	}
+	//	// Assume a standalone cleanup run
+	//	session, err = smb.NewConnection(o)
+	//	if err != nil {
+	//		log.Criticalln(err)
+	//		return
+	//	}
+	//
+	//	defer session.Close()
 
-	defer session.Close()
+	//	share := "IPC$"
+	//	err = session.TreeConnect(share)
+	//	if err != nil {
+	//		log.Errorln(err)
+	//		return
+	//	}
+	//	defer session.TreeDisconnect(share)
+	//	svcctl, err := session.OpenFile(share, "svcctl")
+	//	if err != nil {
+	//		log.Errorln(err)
+	//		return
+	//	}
+	//	defer svcctl.CloseFile()
 
-	share := "IPC$"
-	err = session.TreeConnect(share)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	defer session.TreeDisconnect(share)
-	svcctl, err := session.OpenFile(share, "svcctl")
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	defer svcctl.CloseFile()
-
-	bind, err = dcerpc.Bind(svcctl, dcerpc.MSRPCUuidSvcCtl, dcerpc.MSRPCSvcCtlMajorVersion, dcerpc.MSRPCSvcCtlMinorVersion, dcerpc.MSRPCUuidNdr)
-	if err != nil {
-		log.Errorln("Failed to bind to service")
-		log.Errorln(err)
-		return
-	}
+	//bind, err = dcerpc.Bind(svcctl, dcerpc.MSRPCUuidSvcCtl, dcerpc.MSRPCSvcCtlMajorVersion, dcerpc.MSRPCSvcCtlMinorVersion, dcerpc.MSRPCUuidNdr)
+	//if err != nil {
+	//	log.Errorln("Failed to bind to service")
+	//	log.Errorln(err)
+	//	return
+	//}
 	err = uninstallService(bind, serviceName)
 	if err != nil {
 		if err == dcerpc.ServiceResponseCodeMap[dcerpc.ErrorServiceDoesNotExist] {
@@ -286,7 +156,7 @@ func cleanup(o smb.Options, serviceName, exePath string) (err error) {
 2. If service exists but is disabled, enable it and start the service. Could also be complicated if different service binary.
 3. If service does not exist, create it and start it.
 */
-func installService(bind *dcerpc.ServiceBind, serviceName string, exePath string) error {
+func installService(bind *dcerpc.ServiceBind, serviceName, displayName string, exePath string) error {
 	create := false
 	status, err := bind.GetServiceStatus(serviceName)
 	if err != nil {
@@ -311,7 +181,7 @@ func installService(bind *dcerpc.ServiceBind, serviceName string, exePath string
 		if config.StartType == dcerpc.StartTypeStatusMap[dcerpc.ServiceDisabled] {
 			// Enable service
 			// Also change to correct service binary
-			err = bind.ChangeServiceConfig(serviceName, dcerpc.ServiceNoChange, dcerpc.ServiceDemandStart, dcerpc.ServiceNoChange, exePath, "", "")
+			err = bind.ChangeServiceConfig(serviceName, dcerpc.ServiceNoChange, dcerpc.ServiceDemandStart, dcerpc.ServiceNoChange, exePath, "LocalSystem", "", displayName)
 			if err != nil {
 				log.Errorln(err)
 				return err
@@ -320,14 +190,14 @@ func installService(bind *dcerpc.ServiceBind, serviceName string, exePath string
 	}
 	if create {
 		// 3. Create the service
-		err = bind.CreateService(serviceName, dcerpc.ServiceWin32OwnProcess, dcerpc.ServiceDemandStart, dcerpc.ServiceErrorIgnore, exePath, "LocalSystem", serviceName, true)
+		err = bind.CreateService(serviceName, dcerpc.ServiceWin32OwnProcess, dcerpc.ServiceDemandStart, dcerpc.ServiceErrorIgnore, exePath, "LocalSystem", "", displayName, true)
 		if err != nil {
 			log.Errorln(err)
 			return err
 		}
 	} else {
 		// Start service
-		err = bind.StartService(serviceName)
+		err = bind.StartService(serviceName, nil)
 		if err != nil {
 			log.Errorln(err)
 			return err
@@ -335,7 +205,8 @@ func installService(bind *dcerpc.ServiceBind, serviceName string, exePath string
 	}
 
 	// Wait for pipe to be created
-	time.Sleep(time.Second)
+	fmt.Println("Waiting for service to start")
+	time.Sleep(time.Second * 2)
 
 	return nil
 }
@@ -351,827 +222,439 @@ func uploadServiceBinary(name string) (err error) {
 	createOpts.CreateDisp = smb.FileOpenIf
 	filename := fmt.Sprintf("%s.exe", name)
 
+	/*
+	   1. Check if service binary exists with the name we specified
+	   2. If the binary exists, return that result to allow for reusing that binary
+	   3. Else, upload the binary
+	   4. If error except that it did not exist, fail hard
+	*/
 	f, err := session.OpenFileExt("ADMIN$", filename, createOpts)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
 	if f.CreateAction == smb.FileOpened {
-		/* File already exists.
-		   Either replace the file or try to use the existing psexesvc binary.
-		   However, before than can be done I have to support multiple versions and version negotitation.
-		   For now, quit with an error.
-		*/
-		//err = fmt.Errorf(`psexesvc binary already exists with specified pipename of %s.
-		//A future release might support reuse of an existing binary through version negotiation,
-		//but for now, either remove binary manually or re-run this binary with the --clean flag
-		//`, name)
-		//log.Errorf("%v\n", err)
 		f.CloseFile()
 		return
 	}
+
 	f.CloseFile()
 	err = session.PutFile("ADMIN$", filename, 0, bytes.NewReader(psexecbytes).Read)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
+
 	return
 }
 
-func copyStdinEncrypted(dst *smb.File, src io.Reader) (written int64, err error) {
-	log.Debug("copyStdinEncrypted(): Enter")
-	scanner := bufio.NewScanner(src)
-	var input string
-	defer log.Debug("copyStdinEncrypted(): Exit")
-
-	/* The Psexesvc binary appears to only read one byte per message on the pipe
-	   so if I send a full command with line break over the stdinpipe in one message
-	   to cmd I get back the response "More?". Only if I send one write request for each
-	   byte of the input it seems to work correctly. */
-    ciphertext := []byte{}
-    n := 0
-ScanLoop:
-	for scanner.Scan() {
-		input = scanner.Text()
-		input += "\r\n"
-		for _, b := range input {
-            // First we need to encrypt every single char written as input as its own ciphertext...
-            ciphertext, err = enc.encrypt([]byte{byte(b)})
-            if err != nil {
-                break ScanLoop
-            }
-
-            // First write size of ciphertext
-            sizeBuf := make([]byte, 4)
-            binary.LittleEndian.PutUint32(sizeBuf, uint32(len(ciphertext)))
-            n, err = dst.WriteFile(sizeBuf, 0)
-            if err != nil {
-                break ScanLoop
-            }
-			written += int64(n)
-            // Write actual encrypted data
-            n, err = dst.WriteFile(ciphertext, 0)
-			//n, ew := dst.WriteFile([]byte{byte(b)}, 0)
-			written += int64(n)
-			if err != nil {
-				break ScanLoop
-			}
-			if n != len(ciphertext) {
-				err = fmt.Errorf("short write")
-				break ScanLoop
-			}
-		}
-	}
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	err = scanner.Err()
-	if err != nil {
-		log.Errorln(err)
-	}
-	return
-}
-
-
-func copyStdin(dst *smb.File, src io.Reader) (written int64, err error) {
-	log.Debug("copyStdin(): Enter")
-	scanner := bufio.NewScanner(src)
-	var input string
-	defer log.Debug("copyStdin(): Exit")
-
-	/* The Psexesvc binary appears to only read one byte per message on the pipe
-	   so if I send a full command with line break over the stdinpipe in one message
-	   to cmd I get back the response "More?". Only if I send one write request for each
-	   byte of the input it seems to work correctly. */
-ScanLoop:
-	for scanner.Scan() {
-		input = scanner.Text()
-		input += "\r\n"
-		for _, b := range input {
-			n, ew := dst.WriteFile([]byte{byte(b)}, 0)
-			written += int64(n)
-			if ew != nil {
-				err = ew
-				break ScanLoop
-			}
-			if n != 1 {
-				err = fmt.Errorf("short write")
-				break ScanLoop
-			}
-		}
-	}
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	err = scanner.Err()
-	if err != nil {
-		log.Errorln(err)
-	}
-	return
-}
-
-type stream struct {
-	find      []byte
-	replace   []byte
-	closeChan chan struct{}
-}
-
-func (self *stream) copyReplaceEncrypted(dst io.Writer, src *smb.File) (written int64, err error) {
-	log.Debug("copyReplaceEncrypted(): Enter")
-	defer log.Debug("copyReplaceEncrypted(): Exit")
-
-    sizeBuf := make([]byte, 4)
-    size := 0
-	var buf []byte 
-CopyLoop:
-	for {
-		time.Sleep(time.Millisecond * 5)
-		nr, er := src.ReadFile(sizeBuf, 0)
-        /*
-        if readSize == 0, check for errors
-        if readBuf == 0, check for errors
-        1. Read size into buff
-        2. Read number of bytes specified in size buf
-        3. Decrypt bytes
-        4. Replace if applicable
-        5. Return
-        If error during any of the read steps, check for quit, exit etc.
-        */
-		if nr > 0 {
-            size = int(binary.LittleEndian.Uint32(sizeBuf))
-            if size == 0 {
-                log.Errorln("Read 4 bytes for size and got a size of 0")
-                continue
-            }
-            buf = make([]byte, size)
-            nr, er = src.ReadFile(buf, 0)
-            if nr > 0 {
-                // Check if using encryption
-                plaintext, ed := enc.decrypt(buf)
-                if ed != nil {
-                    log.Errorln(ed)
-                    err = ed
-                    break
-                }
-			    if len(self.find) > 0 {
-			    	plaintext = bytes.ReplaceAll(plaintext, self.find, self.replace)
-			    }
-                nr = len(plaintext)
-
-			    //log.Debugf("copyReplace: Writing bytes: '%s' ending with: %x\n", buf[0:nr], buf[nr-2:nr])
-			    nw, ew := dst.Write(plaintext)
-			    if nw < 0 || nr < nw {
-			    	nw = 0
-			    	if ew == nil {
-			    		ew = fmt.Errorf("invalid write result")
-			    	}
-			    }
-			    written += int64(nw)
-			    if ew != nil {
-			    	err = ew
-			    	break
-			    }
-			    if nr != nw {
-			    	err = fmt.Errorf("short write")
-			    	break
-			    }
-
-            }
-		}
-		if er != nil {
-			if er == smb.FsctlStatusMap[smb.FsctlStatusPipeDisconnected] {
-				break CopyLoop
-			} else if er == io.EOF {
-				continue
-			} else {
-				select {
-				case <-quitChan:
-					break CopyLoop
-				default:
-					err = er
-					break CopyLoop
-					//if _, ok := src.(net.Conn); ok {
-					//	break CopyLoop
-					//}
-				}
-			}
-		}
-	}
-	close(self.closeChan)
-	if err != nil {
-		log.Debugf("copyReplace exit with error: %v for replace value %x\n", err, self.replace)
-	}
-	return written, err
-}
-
-func (self *stream) copyReplace(dst io.Writer, src *smb.File) (written int64, err error) {
-	log.Debug("copyReplace(): Enter")
-	defer log.Debug("copyReplace(): Exit")
-
-	size := 32 * 1024
-	buf := make([]byte, size)
-CopyLoop:
-	for {
-		time.Sleep(time.Millisecond * 5)
-		//log.Debugln("Attempting to read")
-		nr, er := src.ReadFile(buf, 0)
-		//log.Debugf("Read %d bytes, er: %v\n", nr, er)
-		if nr > 0 {
-			if len(self.find) > 0 {
-				buf = bytes.ReplaceAll(buf, self.find, self.replace)
-			}
-			//log.Debugf("copyReplace: Writing bytes: '%s' ending with: %x\n", buf[0:nr], buf[nr-2:nr])
-			nw, ew := dst.Write(buf[0:nr])
-			if nw < 0 || nr < nw {
-				nw = 0
-				if ew == nil {
-					ew = fmt.Errorf("invalid write result")
-				}
-			}
-			written += int64(nw)
-			if ew != nil {
-				err = ew
-				break
-			}
-			if nr != nw {
-				err = fmt.Errorf("short write")
-				break
-			}
-		}
-		if er != nil {
-			if er == smb.FsctlStatusMap[smb.FsctlStatusPipeDisconnected] {
-				break CopyLoop
-			} else if er == io.EOF {
-				continue
-			} else {
-				select {
-				case <-quitChan:
-					break CopyLoop
-				default:
-					err = er
-					break CopyLoop
-					//if _, ok := src.(net.Conn); ok {
-					//	break CopyLoop
-					//}
-				}
-			}
-		}
-	}
-	close(self.closeChan)
-	if err != nil {
-		log.Debugf("copyReplace exit with error: %v for replace value %x\n", err, self.replace)
-	}
-	return written, err
-}
-
-type SimpleBlob struct {
-    BlobHeader
-    algid       uint32
-    blob        []byte
-}
-
-type BlobHeader struct {
-    bType       byte
-    bVersion    byte
-    reserved    uint16
-    keyAlg      uint32
-}
-
-type RSAPubKey struct {
-    magic       uint32
-    bitlen      uint32
-    pubexp      uint32
-}
-
-type PublicKeyBlob struct {
-    BlobHeader 
-    RSAPubKey
-    modulus         []byte
-}
-
-func (self *SimpleBlob) Marshal() ([]byte, error) {
-    w := bytes.NewBuffer(make([]byte, 0))
-    w.WriteByte(self.BlobHeader.bType)
-    w.WriteByte(self.BlobHeader.bVersion)
-    binary.Write(w, binary.LittleEndian, self.BlobHeader.reserved)
-    binary.Write(w, binary.LittleEndian, self.BlobHeader.keyAlg)
-    binary.Write(w, binary.LittleEndian, self.algid)
-    binary.Write(w, binary.LittleEndian, self.blob)
-    return w.Bytes(), nil
-}
-
-func reverse(a []byte) {
-    for i, j := 0, len(a)-1; i < j; i, j = i+1, j-1 {
-	    a[i], a[j] = a[j], a[i]
-	}
-    return
-}
-
-//NOTE Something is incorrect here. Either public key parsing, encryption of session key, or representation of SIMPLEBLOB that is returned
 func testEncrypt(keyBlob []byte) (sessionKey, blob []byte, err error) {
-    pb := PublicKeyBlob{
-            BlobHeader: BlobHeader{
-            bType: keyBlob[0],
-            bVersion: keyBlob[1],
-            keyAlg: binary.LittleEndian.Uint32(keyBlob[4:]),
-        },
-        RSAPubKey: RSAPubKey{
-            magic: binary.LittleEndian.Uint32(keyBlob[8:]),
-            bitlen: binary.LittleEndian.Uint32(keyBlob[12:]),
-            pubexp: binary.LittleEndian.Uint32(keyBlob[16:]),
-        },
-    }
-    keylen := pb.bitlen/8
+	pb := PublicKeyBlob{
+		BlobHeader: BlobHeader{
+			bType:    keyBlob[0],
+			bVersion: keyBlob[1],
+			keyAlg:   binary.LittleEndian.Uint32(keyBlob[4:]),
+		},
+		RSAPubKey: RSAPubKey{
+			magic:  binary.LittleEndian.Uint32(keyBlob[8:]),
+			bitlen: binary.LittleEndian.Uint32(keyBlob[12:]),
+			pubexp: binary.LittleEndian.Uint32(keyBlob[16:]),
+		},
+	}
+	keylen := pb.bitlen / 8
 
-    modulusBytes := make([]byte, keylen)
-    copy(modulusBytes, keyBlob[20:20+keylen])
-    reverse(modulusBytes)
-    modulus := big.NewInt(0).SetBytes(modulusBytes)
+	modulusBytes := make([]byte, keylen)
+	copy(modulusBytes, keyBlob[20:20+keylen])
+	reverse(modulusBytes)
+	modulus := big.NewInt(0).SetBytes(modulusBytes)
 
-    //pb.modulus = keyBlob[20:20+keylen]
-    //fmt.Printf("type: %d, Version: %d, keyAlg: 0x%x, magic: %x, bitlen: %d, pubexp: %d, modulus: %x\n", pb.bType, pb.bVersion, pb.keyAlg, pb.magic, pb.bitlen, pb.pubexp, pb.modulus)//, keySize, keyBlob[12:])
-    pubkey := rsa.PublicKey{
-        E: int(pb.pubexp),
-        //N: big.NewInt(0).SetBytes(pb.modulus),
-        N: modulus,
-    }
-    //fmt.Printf("pubkey.Size(): %d, pubkey.modulus: %d, pb.modulus: %d\n", pubkey.Size(), pubkey.N, pb.modulus)
-    //fmt.Printf("pubkey bitlen: %d\n", pubkey.N.BitLen())
+	pubkey := rsa.PublicKey{
+		E: int(pb.pubexp),
+		N: modulus,
+	}
 
-    sessionKey = make([]byte, 32)
-    _, err = rand.Read(sessionKey)
-    if err != nil {
-        fmt.Println(err)
-        return
-    }
+	sessionKey = make([]byte, 32)
+	_, err = rand.Read(sessionKey)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
 
-    //msgLen := len(sessionKey)
-    ////fmt.Printf("pubkey.Size(): %d\n", pubkey.Size())
-    ////step := pubkey.Size() - 2*sha256.New().Size() - 2
-    //step := 128 - 2*sha256.New().Size() - 2
-    //var encryptedBytes []byte
+	encryptedBytes, err := rsa.EncryptPKCS1v15(srand.Reader, &pubkey, sessionKey)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	reverse(encryptedBytes)
 
-    //for start := 0; start < msgLen; start += step {
-    //    finish := start + step
-    //    if finish > msgLen {
-    //        finish = msgLen
-    //    }
+	sblob := SimpleBlob{
+		BlobHeader: BlobHeader{
+			bType:    1,
+			bVersion: 2,
+			keyAlg:   0x6610, // Algorithm of session key or of pubkey encryption?
+		},
+		algid: 0xa400,
+		blob:  encryptedBytes,
+	}
+	blob, _ = sblob.Marshal()
 
-    //    //fmt.Printf("start: %d, step: %d, finish: %d\n", start, step, finish)
-
-    //    encryptedBlockBytes, err := rsa.EncryptOAEP(sha256.New(), srand.Reader, &pubkey, sessionKey[start:finish], []byte{})
-    //    if err != nil {
-    //        fmt.Println(err)
-    //        return nil, nil, err
-    //    }
-
-    //    encryptedBytes = append(encryptedBytes, encryptedBlockBytes...)
-    //}
-    ////fmt.Printf("Ciphertext: %x\n", ciphertext)
-
-    encryptedBytes, err := rsa.EncryptPKCS1v15(srand.Reader, &pubkey, sessionKey)
-    if err != nil {
-        fmt.Println(err)
-        return
-    }
-    reverse(encryptedBytes)
-
-    sblob := SimpleBlob{
-        BlobHeader: BlobHeader{
-            bType: 1,
-            bVersion: 2,
-            keyAlg: 0x6610, // Algorithm of session key or of pubkey encryption?
-        },
-        algid: 0xa400,
-        blob: encryptedBytes,
-    }
-    blob, _ = sblob.Marshal()
-
-    return 
-}
-
-func padd(data []byte, blocksize int) []byte {
-    dlen := len(data)
-    var pad []byte
-    diff := dlen % blocksize
-    if diff == 0 {
-        // Add extra block
-        pad = make([]byte, blocksize)
-        for i:= 0; i<blocksize; i++ {
-            pad[i] = byte(blocksize)
-        }
-    } else {
-        paddlen := blocksize - diff
-        pad = make([]byte, paddlen)
-        for i:= 0; i<paddlen; i++ {
-            pad[i] = byte(paddlen)
-        }
-    }
-
-    return append(data, pad...)
-}
-
-func unpadd(data []byte, blocksize int) ([]byte, error) {
-    dlen := len(data)
-    if dlen > 0 {
-        if dlen % blocksize != 0 {
-            err := fmt.Errorf("Datalen is not a multiple of the blocksize")
-            fmt.Println(err)
-            return nil, err
-        }
-
-        if data[dlen-1] > byte(blocksize) {
-            err := fmt.Errorf("Invalid or missing padding")
-            fmt.Println(err)
-            return nil, err
-        }
-        padlen := data[dlen-1]
-        for i:= dlen-1; i>dlen-int(padlen)-1; i-- {
-            if data[i] != padlen {
-                err := fmt.Errorf("Invalid or missing padding")
-                fmt.Println(err)
-                return nil, err
-            }
-        }
-        unpadded := make([]byte, len(data)-int(padlen))
-        copy(unpadded, data[:len(unpadded)])
-        //fmt.Printf("data before:\n%x\ndata after padd removed:\n%x\n", data, data[:len(data)-int(padlen)])
-        //return data[:len(data)-int(padlen)], nil
-        return unpadded, nil
-    }
-    return nil, fmt.Errorf("No data to unpadd")
-}
-
-type encryptor struct {
-    //d   cipher.BlockMode
-    //e   cipher.BlockMode
-    block cipher.Block
-    key []byte
+	return
 }
 
 func newEncryptor(sessionKey []byte) (*encryptor, error) {
-    var err error
-    enc := &encryptor{}
-    enc.block, err = aes.NewCipher(sessionKey)
-    if err != nil {
-        fmt.Println(err)
-        return nil, err
-    }
-    // CBC by default in microsoft CSP
-    //enc.e = cipher.NewCBCEncrypter(block, make([]byte, block.BlockSize())) // What is default IV length?
-    //enc.d = cipher.NewCBCDecrypter(block, make([]byte, block.BlockSize())) // What is default IV length?
-    enc.key = make([]byte, len(sessionKey))
-    copy(enc.key, sessionKey)
-    return enc, nil
+	var err error
+	enc := &encryptor{}
+	enc.block, err = aes.NewCipher(sessionKey)
+	if err != nil {
+		fmt.Println(err)
+		return nil, err
+	}
+	// CBC by default in microsoft CSP
+	enc.key = make([]byte, len(sessionKey))
+	copy(enc.key, sessionKey)
+	return enc, nil
 }
 
 func (self *encryptor) encrypt(data []byte) (ciphertext []byte, err error) {
-    // Handle padding:
-    e := cipher.NewCBCEncrypter(self.block, make([]byte, self.block.BlockSize()))
-    plaintext := padd(data, e.BlockSize())
-    ciphertext = make([]byte, len(plaintext))
+	// Handle padding:
+	e := cipher.NewCBCEncrypter(self.block, make([]byte, self.block.BlockSize()))
+	plaintext := padd(data, e.BlockSize())
+	ciphertext = make([]byte, len(plaintext))
 
-    // encrypt
-    e.CryptBlocks(ciphertext, plaintext)
-    return
+	// encrypt
+	e.CryptBlocks(ciphertext, plaintext)
+	return
 }
 
 func (self *encryptor) decrypt(data []byte) (plaintext []byte, err error) {
 
-    d := cipher.NewCBCDecrypter(self.block, make([]byte, self.block.BlockSize()))
-    plaintext = make([]byte, len(data))
-    // decrypt
-    d.CryptBlocks(plaintext, data)
+	d := cipher.NewCBCDecrypter(self.block, make([]byte, self.block.BlockSize()))
+	plaintext = make([]byte, len(data))
+	// decrypt
+	d.CryptBlocks(plaintext, data)
 
-    // Handle padding:
-    plaintext, err = unpadd(plaintext, d.BlockSize())
-    return
+	// Handle padding:
+	plaintext, err = unpadd(plaintext, d.BlockSize())
+	return
 }
 
-func testNew() {
-    //For newer version
-	share := "IPC$"
-	createOpts := smb.NewCreateReqOpts()
-	createOpts.DesiredAccess |= smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes
-	createOpts.ShareAccess |= smb.FileShareDelete
-	createOpts.CreateOpts |= smb.FileSynchronousIONonAlert
-
-	f2, err := session.OpenFileExt(share, "PSEXESVC", createOpts)
+func handleV22(f2 *smb.File) (err error) {
+	// Read buffer length
+	readBuf := make([]byte, 4)
+	_, err = f2.ReadFile(readBuf, 0)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
-	defer f2.CloseFile()
-
-    // Send version
-    buf := make([]byte, 16)
-    buf[0] = 0xc8
-
-     ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
-     if err != nil {
-     	return
-     }
-    ioCtlReq.MaxOutputResponse = 16
-
-     // Send SMB IoCTL Request
-     ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
-     //_, err = f2.WriteIoCtlReq(ioCtlReq)
-     if err != nil {
-        log.Errorln(err)
-     	return
-     }
-     if ioCtlRes.Buffer[0] != 0xc8 {
-         fmt.Println("invalid version received %x\n", ioCtlRes.Buffer[0])
-         return
-     }
-    // Check result header for errors?
-
-    // Read buffer length
-    readBuf := make([]byte, 4)
-    _, err = f2.ReadFile(readBuf, 0)
-    if err != nil {
-        log.Errorln(err)
-        return
-    }
-    buffLen := binary.LittleEndian.Uint32(readBuf)
-    fmt.Printf("Server is sending %d bytes\n", buffLen)
-    readBuf = make([]byte, buffLen)
-    _, err = f2.ReadFile(readBuf, 0)
-    if err != nil {
-        log.Errorln(err)
-        return
-    }
-    // Should expect to get CALG_RSA_KEYX algorithm specified by 0xa400 after type and version of 2 bytes  + 2 bytes reserved
-    //fmt.Printf("received \n%v\n", hex.Dump(readBuf))
-    //fmt.Printf("received \n%s\n", readBuf)
-    //fmt.Printf("received \n%x\n", readBuf)
-    fmt.Println("Trying to generate a session key and encrypt with received public key")
-    sessionKey, returnBlob, err := testEncrypt(readBuf)
-
-    enc, err = newEncryptor(sessionKey)
-    if err != nil {
-        fmt.Println(err)
-        return
-    }
-
-    fmt.Printf("Sending size of SIMPLEBLOB: %d\n", len(returnBlob))
-    writeBuf := make([]byte, 0, 4)
-    writeBuf = binary.LittleEndian.AppendUint32(writeBuf, uint32(len(returnBlob)))
-
-    // Send size of returnBlob
-    n, err := f2.WriteFile(writeBuf, 0)
-    if err != nil {
-        log.Errorln(err)
-        return
-    }
-    if n != 4 {
-        log.Errorln("Failed to send size of returnBlob")
-        return
-    }
-
-    fmt.Println("Sending SIMPLEBLOB")
-    // Send returnBlob
-    n, err = f2.WriteFile(returnBlob, 0)
-    if err != nil {
-        log.Errorln(err)
-        return
-    }
-    if n != len(returnBlob) {
-        log.Errorln("Failed to send returnblob")
-        return
-    }
-
-    fmt.Println("Generating process blob")
-
-    //fmt.Println("Done")
-    //fmt.Printf("sessionKey: %x\n", sessionKey)
-
-	rand.Seed(time.Now().Unix())
-
-	procId := uint32(rand.Intn(10000)) // Try to limit the range of numbers
+	buffLen := binary.LittleEndian.Uint32(readBuf)
+	readBuf = make([]byte, buffLen)
+	_, err = f2.ReadFile(readBuf, 0)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
+	// Should expect to get CALG_RSA_KEYX algorithm specified by 0xa400 after type and version of 2 bytes  + 2 bytes reserved,
+	log.Debugln("Trying to generate a session key and encrypt with received public key")
 
-	hostId := fmt.Sprintf("DESKTOP-%s", GetPsuedoRandString(7))
+	// Parse server public key from message
+	pb := PublicKeyBlob{
+		BlobHeader: BlobHeader{
+			bType:    readBuf[0],
+			bVersion: readBuf[1],
+			keyAlg:   binary.LittleEndian.Uint32(readBuf[4:]),
+		},
+		RSAPubKey: RSAPubKey{
+			magic:  binary.LittleEndian.Uint32(readBuf[8:]),
+			bitlen: binary.LittleEndian.Uint32(readBuf[12:]),
+			pubexp: binary.LittleEndian.Uint32(readBuf[16:]),
+		},
+	}
+	keylen := pb.bitlen / 8
 
-	proc := process{
-		size:     19032,
-		pid:      procId,
-		hostname: hostId,
-        workDir:  "C:\\Windows",
-		isSystem: false,
-		username: "Administrator",
-		password: "asdqwe123",
+	modulusBytes := make([]byte, keylen)
+	copy(modulusBytes, readBuf[20:20+keylen])
+	// modulus is sent as Little endian but math/big uses Big endian
+	reverse(modulusBytes)
+	modulus := big.NewInt(0).SetBytes(modulusBytes)
+
+	pubkey := rsa.PublicKey{
+		E: int(pb.pubexp),
+		N: modulus,
 	}
 
-	//cmdParts := strings.Split("ipconfig", " ")
-	cmdParts := strings.Split("cmd", " ")
-	proc.procPath = cmdParts[0]
-	if len(cmdParts) > 1 {
-		proc.procArgs = strings.Join(cmdParts[1:], " ")
-	}
-
-    buf, err = enc.encrypt(proc.Marshal())
-    if err != nil {
-        fmt.Println(err)
-        return
-    }
-    // Send size of command
-    n, err = f2.WriteFile(binary.LittleEndian.AppendUint32(make([]byte, 0), uint32(len(buf))), 0)
+	sessionKey := make([]byte, 32)
+	// TODO Seed PRNG or use srand.Read
+	_, err = rand.Read(sessionKey)
 	if err != nil {
-        log.Errorln("Failed to send size of command")
-		log.Errorln(err)
+		fmt.Println(err)
 		return
 	}
-    if n != 4 {
-        log.Errorln("Failed to send size of encrypted PROC")
-        return
-    }
 
-	n, err = f2.WriteFile(buf, 0)
+	encryptedBytes, err := rsa.EncryptPKCS1v15(srand.Reader, &pubkey, sessionKey)
 	if err != nil {
-		log.Errorln(err)
+		fmt.Println(err)
 		return
 	}
-	if n != len(buf) {
-		log.Errorln("Did not write entire encrypted proc buffer")
-		return
-	}
+	reverse(encryptedBytes)
 
-	pipeCreateOpts := smb.NewCreateReqOpts()
-	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
-	pipeCreateOpts.ShareAccess |= smb.FileShareDelete
-	pipeCreateOpts.CreateOpts |= smb.FileSynchronousIONonAlert
-
-	pipeStdinReq := PipeWaitReq{
-		timeoutSpec: false,
-		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stdin", "PSEXESVC", proc.hostname, proc.pid),
+	sblob := SimpleBlob{
+		BlobHeader: BlobHeader{
+			bType:    1,
+			bVersion: 2,
+			keyAlg:   0x6610, // Algorithm of session key or of pubkey encryption?
+		},
+		algid: 0xa400,
+		blob:  encryptedBytes,
 	}
-	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdinReq.Marshal())
+	returnBlob, _ := sblob.Marshal()
+
+	enc, err = newEncryptor(sessionKey)
 	if err != nil {
-		log.Errorln(err)
+		fmt.Println(err)
 		return
 	}
-	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	ioCtlReq.MaxOutputResponse = 0
-	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
-	if err != nil { //NOTE Might be trouble with double close if I use this same method for STDERR
-		log.Errorln(err)
-		return
-	}
-	if ioCtlRes.Header.Status != 0 {
-		log.Errorln("Waiting for pipe failed")
-		return
-	}
-	fStdin, err := session.OpenFileExt(share, pipeStdinReq.name, pipeCreateOpts)
+
+	writeBuf := make([]byte, 0, 4)
+	writeBuf = binary.LittleEndian.AppendUint32(writeBuf, uint32(len(returnBlob)))
+
+	// Send size of returnBlob
+	n, err := f2.WriteFile(writeBuf, 0)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
-	defer fStdin.CloseFile()
-
-	// Modify options for stdout and stderr pipes
-	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileReadData | smb.FAccMaskFileReadEA | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
-
-	pipeStdoutReq := PipeWaitReq{
-		timeoutSpec: false,
-		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stdout", "PSEXESVC", proc.hostname, proc.pid),
+	if n != 4 {
+		log.Errorln("Failed to send size of returnBlob")
+		return
 	}
-	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdoutReq.Marshal())
+
+	// Send returnBlob
+	n, err = f2.WriteFile(returnBlob, 0)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
-	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	ioCtlReq.MaxOutputResponse = 0
-	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	if ioCtlRes.Header.Status != 0 {
-		log.Errorln("Waiting for pipe failed")
-		return
-	}
-	fStdout, err := session.OpenFileExt(share, pipeStdoutReq.name, pipeCreateOpts)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	defer fStdout.CloseFile()
-
-	pipeStderrReq := PipeWaitReq{
-		timeoutSpec: false,
-		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stderr", "PSEXESVC", proc.hostname, proc.pid),
-	}
-	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStderrReq.Marshal())
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	ioCtlReq.MaxOutputResponse = 0
-	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	if ioCtlRes.Header.Status != 0 {
-		log.Errorln("Waiting for pipe failed")
+	if n != len(returnBlob) {
+		log.Errorln("Failed to send returnblob")
 		return
 	}
 
-	fStderr, err := session.OpenFileExt(share, pipeStderrReq.name, pipeCreateOpts)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	defer fStderr.CloseFile()
-
-	//7. Continuously read from stdout-pipe until pipe disconnect error.
-	readBuf = make([]byte, 65536)
-	stdoutStream := &stream{
-		closeChan: make(chan struct{}),
-	}
-	stderrStream := &stream{
-		closeChan: make(chan struct{}),
-	}
-    log.Noticef("SessionKey: %x\n", enc.key)
-	go stdoutStream.copyReplaceEncrypted(os.Stdout, fStdout)
-	go stderrStream.copyReplaceEncrypted(os.Stderr, fStderr)
-	go copyStdinEncrypted(fStdin, os.Stdin)
-	select {
-	case <-quitChan:
-	case <-stdoutStream.closeChan:
-		// Wait for both streams to finish
-		<-stderrStream.closeChan
-	case <-stderrStream.closeChan:
-		// Wait for both streams to finish
-		<-stdoutStream.closeChan
-	}
-	//8. Close all pipes
-	fStdin.CloseFile()
-	fStdout.CloseFile()
-	fStderr.CloseFile()
-	//9. Read 19040 bytes from PSEXESVC pipe
-	readBuf = make([]byte, 19040)
-	f2.ReadFile(readBuf, 0)
-	//10. Close PSEXESVC pipe
-	f2.CloseFile()
-
-
-
-    //buf = make([]byte, 4)
-    //binary.LittleEndian.PutUint32(buf, 19040) // Size of key
-    //_, err = f2.WriteFile(buf, 0)
-
-    return
+	return
 }
+
+const (
+	PSEXESVC_VER_21 byte = 0xbe
+	PSEXESVC_VER_22 byte = 0xc8
+)
+
+func determineVersion(f *smb.File) (ver byte, err error) {
+	// Start by sending version 2.2
+	buf := make([]byte, 16)
+	buf[0] = PSEXESVC_VER_22
+
+	ioCtlReq, err := f.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
+	if err != nil {
+		return
+	}
+	ioCtlReq.MaxOutputResponse = 16
+
+	// Send SMB IoCTL Request
+	ioCtlRes, err := f.WriteIoCtlReq(ioCtlReq)
+	if err != nil {
+		log.Errorln(err)
+		return
+	}
+	ver = ioCtlRes.Buffer[0]
+
+	switch ver {
+	case PSEXESVC_VER_21:
+		// Supported
+		log.Infoln("PSEXEC service is running version 2.1")
+		return
+	case PSEXESVC_VER_22:
+		// Supported
+		log.Infoln("PSEXEC service is running version 2.2")
+		err = handleV22(f)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		return
+	default:
+		err = fmt.Errorf(`The remote service binary is reporting an unsupported version of %d and our supported versions are %v.
+        To handle this, either choose a different name for the service and pipe, or remove the existing service
+        and binary with the -clean flag.
+        Future releases might support this version of the psexesvc binary.
+        `, ioCtlRes.Buffer[0], []byte{PSEXESVC_VER_21, PSEXESVC_VER_22})
+		return
+	}
+}
+
+var helpMsg = `
+    Usage: ` + os.Args[0] + ` [options]
+
+    options:
+          --host                Hostname or ip address of remote server. Must be hostname when using Kerberos
+      -P, --port                SMB Port (default 445)
+      -d, --domain              Domain name to use for login
+      -u, --user                Username
+      -p, --pass                Password
+      -n, --no-pass             Disable password prompt and send no credentials
+          --hash                Hex encoded NT Hash for user password
+          --local               Authenticate as a local user instead of domain user
+          --null	            Attempt null session authentication
+	      --service             Name Name of service to create (default PSEXESVC)
+          --display             Display name of service to create (default same as --service name)
+	      --pipe                Name of pipe to create (also name of binary created in remote admin share) (default PSEXESVC)
+      -c, --command             Command to execute. Delimit args with space (default ipconfig)
+	      --clean               Only perform cleanup of service and service binary
+	  -s, --system              Run command as NT AUTHORITY\\SYSTEM
+      -w, --workdir             Working directory for remote process (default c:\Windows)
+	      --noclean             Skip cleanup e.g., service will be left running
+	      --altUser             Alternative username for spawning process
+	      --altPass             Alternative password for spawning process. Mandatory if --pass is not specified.
+          --client-name         Client computer name to send (default random name)
+      -k, --kerberos            Use Kerberos authentication. (KRB5CCNAME will be checked on Linux)
+          --dc-ip               Optionally specify ip of KDC when using Kerberos authentication
+          --target-ip           Optionally specify ip of target when using Kerberos authentication
+          --aes-key             Use a hex encoded AES128/256 key for Kerberos authentication
+          --relay               Start an SMB listener that will relay incoming
+                                NTLM authentications to the remote server and
+                                use that connection. NOTE that this forces SMB 2.1
+                                without encryption.
+          --relay-port <port>   Listening port for relay (default 445)
+          --socks-host <target> Establish connection via a SOCKS5 proxy server
+          --socks-port <port>   SOCKS5 proxy port (default 1080)
+      -t, --timeout             Dial timeout in seconds (default 5)
+          --noenc               Disable smb encryption
+          --smb2                Force smb 2.1
+          --verbose             Enable verbose logging
+          --debug               Enable debug logging
+      -v, --version             Show version
+`
 
 func main() {
-	host := flag.String("host", "", "Host")
-	username := flag.String("user", "", "Username for authenticating against SMB")
-	password := flag.String("pass", "", "Password for authenticating against SMB")
-	hash := flag.String("hash", "", "Hex encoded NT Hash for user")
-	domain := flag.String("d", "", "domain")
-	port := flag.Int("port", 445, "SMB Port (default 445)")
-	debug := flag.Bool("debug", false, "enable debugging")
-	noEnc := flag.Bool("noenc", false, "disable smb encryption")
-	forceSMB2 := flag.Bool("smb2", false, "Force smb 2.1")
-	serviceName := flag.String("service", "PSEXESVC", "Name of service to create")
-	pipeName := flag.String("pipe", "PSEXESVC", "Name of pipe to create (also name of binary created in remote admin share)")
-	command := flag.String("c", "ipconfig", "Command to execute. Delimit args with space")
-	cleanupFlag := flag.Bool("clean", false, "Only perform cleanup of service and service binary")
-	systemFlag := flag.Bool("s", false, "Run command as NT AUTHORITY\\SYSTEM")
-	workingDir := flag.String("w", "C:\\Windows", "Working directory for remote process")
-	skipCleanup := flag.Bool("noclean", false, "Skip cleanup e.g., service will be left running")
-	altUser := flag.String("altUser", "", "Alternative username for spawning process")
-	altPass := flag.String("altPass", "", "Alternative password for spawning process")
-
-	log.Set("github.com/jfjallid/go-smb/smb", "smb", log.LevelError, log.LstdFlags|log.Lshortfile, log.DefaultOutput)
-	//log.Set("github.com/jfjallid/go-smb/smb", "smb", log.LevelDebug, log.LstdFlags|log.Lshortfile, log.DefaultOutput)
-	//log.SetFlags(log.LstdFlags | log.Lshortfile)
-	//log.SetLogLevel(log.LevelDebug)
-	var hashBytes []byte
+	var host, username, password, hash, domain, socksIP, targetIP, dcIP, aesKey, serviceName, displayName, pipeName, clientName, command, workingDir, altUser, altPass string
+	var port, dialTimeout, socksPort, relayPort int
+	var debug, noEnc, forceSMB2, localUser, nullSession, version, verbose, relay, noPass, kerberos, cleanup, system, skipCleanup bool
 	var err error
-	quitChan = make(chan struct{})
+
+	flag.Usage = func() {
+		fmt.Println(helpMsg)
+		os.Exit(0)
+	}
+	flag.StringVar(&host, "host", "", "")
+	flag.StringVar(&username, "u", "", "")
+	flag.StringVar(&username, "user", "", "")
+	flag.StringVar(&password, "p", "", "")
+	flag.StringVar(&password, "pass", "", "")
+	flag.StringVar(&hash, "hash", "", "")
+	flag.StringVar(&domain, "d", "", "")
+	flag.StringVar(&domain, "domain", "", "")
+	flag.IntVar(&port, "P", 445, "")
+	flag.IntVar(&port, "port", 445, "")
+	flag.StringVar(&serviceName, "service", "PSEXESVC", "")
+	flag.StringVar(&pipeName, "pipe", "PSEXESVC", "")
+	flag.StringVar(&command, "c", "ipconfig", "")
+	flag.StringVar(&command, "command", "ipconfig", "")
+	flag.BoolVar(&cleanup, "clean", false, "")
+	flag.BoolVar(&system, "system", false, "")
+	flag.BoolVar(&system, "s", false, "")
+	flag.StringVar(&workingDir, "w", "C:\\Windows", "")
+	flag.BoolVar(&skipCleanup, "noclean", false, "")
+	flag.StringVar(&altUser, "altUser", "", "")
+	flag.StringVar(&altPass, "altPass", "", "")
+	flag.StringVar(&clientName, "client-name", "", "")
+	flag.StringVar(&displayName, "display", "", "")
+	flag.BoolVar(&debug, "debug", false, "")
+	flag.BoolVar(&noEnc, "noenc", false, "")
+	flag.BoolVar(&forceSMB2, "smb2", false, "")
+	flag.BoolVar(&localUser, "local", false, "")
+	flag.IntVar(&dialTimeout, "t", 5, "")
+	flag.IntVar(&dialTimeout, "timeout", 5, "")
+	flag.BoolVar(&nullSession, "null", false, "")
+	flag.BoolVar(&version, "v", false, "")
+	flag.BoolVar(&verbose, "verbose", false, "")
+	flag.BoolVar(&version, "version", false, "")
+	flag.BoolVar(&relay, "relay", false, "")
+	flag.IntVar(&relayPort, "relay-port", 445, "")
+	flag.StringVar(&socksIP, "socks-host", "", "")
+	flag.IntVar(&socksPort, "socks-port", 1080, "")
+	flag.BoolVar(&noPass, "no-pass", false, "")
+	flag.BoolVar(&noPass, "n", false, "")
+	flag.BoolVar(&kerberos, "k", false, "")
+	flag.BoolVar(&kerberos, "kerberos", false, "")
+	flag.StringVar(&targetIP, "target-ip", "", "")
+	flag.StringVar(&dcIP, "dc-ip", "", "")
+	flag.StringVar(&aesKey, "aes-key", "", "")
 
 	flag.Parse()
-	if *host == "" {
-		log.Errorln("Must specify a hostname")
+
+	if debug {
+		golog.Set("github.com/jfjallid/go-smb/smb", "smb", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/spnego", "spnego", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/gss", "gss", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc", "dcerpc", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc/msrrp", "msrrp", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/krb5ssp", "krb5ssp", golog.LevelDebug, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		log.SetFlags(golog.LstdFlags | golog.Lshortfile)
+		log.SetLogLevel(golog.LevelDebug)
+	} else if verbose {
+		golog.Set("github.com/jfjallid/go-smb/smb", "smb", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/spnego", "spnego", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/gss", "gss", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc", "dcerpc", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc/msrrp", "msrrp", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/krb5ssp", "krb5ssp", golog.LevelInfo, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		log.SetLogLevel(golog.LevelInfo)
+	} else {
+		golog.Set("github.com/jfjallid/go-smb/smb", "smb", golog.LevelNotice, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/spnego", "spnego", golog.LevelNotice, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc", "dcerpc", golog.LevelNotice, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/smb/dcerpc/msrrp", "msrrp", golog.LevelNotice, golog.LstdFlags, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/gss", "gss", golog.LevelNotice, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+		golog.Set("github.com/jfjallid/go-smb/krb5ssp", "krb5ssp", golog.LevelNotice, golog.LstdFlags|golog.Lshortfile, golog.DefaultOutput, golog.DefaultErrOutput)
+	}
+
+	if version {
+		fmt.Printf("Version: %s\n", release)
+		bi, ok := rundebug.ReadBuildInfo()
+		if !ok {
+			log.Errorln("Failed to read build info to locate version imported modules")
+		}
+		for _, m := range bi.Deps {
+			fmt.Printf("Package: %s, Version: %s\n", m.Path, m.Version)
+		}
 		return
 	}
 
-	if *hash != "" {
-		hashBytes, err = hex.DecodeString(*hash)
+	var hashBytes []byte
+	var aesKeyBytes []byte
+
+	if host == "" && targetIP == "" {
+		log.Errorln("Must specify a hostname or ip")
+		flag.Usage()
+		return
+	}
+	if host != "" && targetIP == "" {
+		targetIP = host
+	} else if host == "" && targetIP != "" {
+		host = targetIP
+	}
+
+	if socksIP != "" && isFlagSet("timeout") {
+		log.Errorln("When a socks proxy is specified, --timeout is not supported")
+		flag.Usage()
+		return
+	}
+
+	if dialTimeout < 1 {
+		log.Errorln("Valid value for the timeout is > 0 seconds")
+		return
+	}
+
+	if hash != "" {
+		hashBytes, err = hex.DecodeString(hash)
 		if err != nil {
 			fmt.Println("Failed to decode hash")
 			log.Errorln(err)
@@ -1179,51 +662,93 @@ func main() {
 		}
 	}
 
-	if (*password == "") && (hashBytes == nil) {
-		fmt.Printf("Enter password: ")
-		passBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
+	if aesKey != "" {
+		aesKeyBytes, err = hex.DecodeString(aesKey)
+		if err != nil {
+			fmt.Println("Failed to decode aesKey")
+			log.Errorln(err)
+			return
+		}
+		if len(aesKeyBytes) != 16 && len(aesKeyBytes) != 32 {
+			fmt.Println("Invalid keysize of AES Key")
+			return
+		}
+	}
+
+	if noPass {
+		password = ""
+		hashBytes = nil
+		aesKeyBytes = nil
+	} else {
+		if (password == "") && (hashBytes == nil) && (aesKeyBytes == nil) {
+			if (username != "") && (!nullSession) {
+				// Check if password is already specified to be empty
+				if !isFlagSet("P") && !isFlagSet("pass") {
+					fmt.Printf("Enter password: ")
+					passBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
+					fmt.Println()
+					if err != nil {
+						log.Errorln(err)
+						return
+					}
+					password = string(passBytes)
+				}
+			}
+		}
+	}
+
+	options := smb.Options{
+		Host:              targetIP,
+		Port:              port,
+		DisableEncryption: noEnc,
+		ForceSMB2:         forceSMB2,
+	}
+
+	if kerberos {
+		options.Initiator = &spnego.KRB5Initiator{
+			User:     username,
+			Password: password,
+			Domain:   domain,
+			Hash:     hashBytes,
+			AESKey:   aesKeyBytes,
+			SPN:      "cifs/" + host,
+			DCIP:     dcIP,
+		}
+	} else {
+		options.Initiator = &spnego.NTLMInitiator{
+			User:        username,
+			Password:    password,
+			Hash:        hashBytes,
+			Domain:      domain,
+			LocalUser:   localUser,
+			NullSession: nullSession,
+		}
+	}
+
+	// Only if not using SOCKS
+	if dialTimeout != 0 && socksIP == "" {
+		options.DialTimeout, err = time.ParseDuration(fmt.Sprintf("%ds", dialTimeout))
 		if err != nil {
 			log.Errorln(err)
 			return
 		}
-		*password = string(passBytes)
 	}
 
-	if *password == "" && *altPass == "" {
-		fmt.Println("Must specify atleast one password for authentication to the psexec service.")
-		flag.Usage()
-		return
-	}
-
-	//TODO Likely hash is not supported since I send the password in plaintext
-	// I suppose it could be possible to use a hash for smb auth and then use other credentials
-	// for the psexec process
-	options := smb.Options{
-		Host: *host,
-		Port: *port,
-		Initiator: &smb.NTLMInitiator{
-			User:               *username,
-			Password:           *password,
-			Hash:               hashBytes,
-			Domain:             *domain,
-			EncryptionDisabled: *noEnc,
-		},
-		DisableEncryption: *noEnc,
-		ForceSMB2:         *forceSMB2,
-	}
-
-	if *cleanupFlag {
-		err = cleanup(options, *serviceName, *pipeName)
+	if socksIP != "" {
+		dialSocksProxy, err := proxy.SOCKS5("tcp", fmt.Sprintf("%s:%d", socksIP, socksPort), nil, proxy.Direct)
 		if err != nil {
-			log.Noticef("Cleanup did not complete successfully: %v\n", err)
-		} else {
-			log.Noticeln("Done with the cleanup")
+			log.Errorln(err)
+			return
 		}
-		return
+		options.ProxyDialer = dialSocksProxy
 	}
 
-	session, err = smb.NewConnection(options, *debug)
+	if relay {
+		options.RelayPort = relayPort
+		session, err = smb.NewRelayConnection(options)
+	} else {
+		session, err = smb.NewConnection(options)
+	}
 	if err != nil {
 		log.Criticalln(err)
 		return
@@ -1231,16 +756,25 @@ func main() {
 
 	defer session.Close()
 
-	if session.IsSigningRequired {
+	if session.IsSigningRequired() {
 		log.Noticeln("[-] Signing is required")
 	} else {
 		log.Noticeln("[+] Signing is NOT required")
 	}
 
-	if session.IsAuthenticated {
-		log.Noticeln("[+] Login successful")
+	if session.IsAuthenticated() {
+		log.Noticef("[+] Login successful as %s\n", session.GetAuthUsername())
 	} else {
 		log.Noticeln("[-] Login failed")
+		return
+	}
+
+	var encrypted bool
+	quitChan = make(chan struct{})
+	encSizeBuf := make([]byte, 4)
+
+	if displayName == "" {
+		displayName = serviceName
 	}
 
 	// Create ctrl-handling
@@ -1255,8 +789,7 @@ func main() {
 		return
 	}
 	defer session.TreeDisconnect(share)
-    testNew()
-    return
+
 	svcctl, err := session.OpenFile(share, "svcctl")
 	if err != nil {
 		log.Errorln(err)
@@ -1271,6 +804,23 @@ func main() {
 		return
 	}
 
+	if cleanup {
+		err = doCleanup(serviceName, pipeName)
+		if err != nil {
+			log.Noticef("Cleanup did not complete successfully: %v\n", err)
+		} else {
+			log.Noticeln("Done with the cleanup")
+		}
+		return
+	}
+
+	// PsExec require a password in order to spawn a logon session, so no way around providing cleartext creds
+	if password == "" && altPass == "" {
+		fmt.Println("Must specify atleast one password for authentication to the psexec service.")
+		flag.Usage()
+		return
+	}
+
 	rand.Seed(time.Now().Unix())
 
 	procId := uint32(rand.Intn(10000)) // Try to limit the range of numbers
@@ -1279,111 +829,200 @@ func main() {
 		return
 	}
 
-	hostId := fmt.Sprintf("DESKTOP-%s", GetPsuedoRandString(7))
+	hostId := clientName
+	if clientName == "" {
+		hostId = fmt.Sprintf("DESKTOP-%s", GetPsuedoRandString(7))
+	}
 
 	proc := process{
 		size:     19032,
 		pid:      procId,
 		hostname: hostId,
-		workDir:  *workingDir,
-		isSystem: *systemFlag,
-		username: *username,
-		password: *password,
+		workDir:  workingDir,
+		isSystem: system,
+		username: session.GetAuthUsername(), // Need to include domain name if authed as domain user
+		password: password,
 	}
-	if *altUser != "" && *altPass != "" {
-		proc.username = *altUser
-		proc.password = *altPass
+	if altUser != "" && altPass != "" {
+		proc.username = altUser
+		proc.password = altPass
 	}
 
-	cmdParts := strings.Split(*command, " ")
+	cmdParts := strings.Split(command, " ")
 	proc.procPath = cmdParts[0]
 	if len(cmdParts) > 1 {
 		proc.procArgs = strings.Join(cmdParts[1:], " ")
 	}
 
-	if !*skipCleanup {
-		defer cleanup(options, *serviceName, *pipeName)
-	}
-	// Transfer file
-	err = uploadServiceBinary(*pipeName)
-	if err != nil {
-		log.Errorln(err)
-		return
+	if !skipCleanup {
+		defer doCleanup(serviceName, pipeName)
 	}
 
-	// Check that file was written correctly and exists at location?
-
-	err = installService(bind, *serviceName, fmt.Sprintf("C:\\Windows\\%s.exe", *pipeName))
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-
+	// Check if service is already running
 	createOpts := smb.NewCreateReqOpts()
 	createOpts.DesiredAccess |= smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes
 	createOpts.ShareAccess |= smb.FileShareDelete
 	createOpts.CreateOpts |= smb.FileSynchronousIONonAlert
 
-	f2, err := session.OpenFileExt(share, *pipeName, createOpts)
+	f2, err := session.OpenFileExt(share, pipeName, createOpts)
 	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	defer f2.CloseFile()
+		if err != smb.StatusMap[smb.StatusObjectNameNotFound] {
+			log.Errorln(err)
+			return
+		}
+		// Seems the service is not running with that pipe name
 
+		log.Infoln("Service is not running with specified pipename")
+		//TODO Choose version to upload?
+
+		// Transfer file if it does not already exist
+		err = uploadServiceBinary(pipeName)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+
+		// Check that file was written correctly and exists at location?
+
+		err = installService(bind, serviceName, displayName, fmt.Sprintf("C:\\Windows\\%s.exe", pipeName))
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+
+		f2, err = session.OpenFileExt(share, pipeName, createOpts)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		defer f2.CloseFile()
+		log.Infoln("Service is now running and handle to pipe is opened")
+
+	}
+
+	//TODO Send version we decided to try?
+	// Might be trouble here if we send 4 bytes when 16 bytes are expected for version 2.2
+	// same if we only read 4 bytes back when 16 bytes are transmitted. Perhaps always send and read 16 bytes?
 	// Send version 2.1
-	buf := make([]byte, 4)
-	buf[0] = 0xbe
 
-	ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
-	if err != nil {
-		return
-	}
-	ioCtlReq.MaxOutputResponse = 4
-
-	// Send SMB IoCTL Request
-	ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
+	ver, err := determineVersion(f2)
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
+
+	// Send version 2.2
+	//buf := make([]byte, 16)
+	//buf[0] = 0xc8
+
+	//time.Sleep(time.Second * 10)
+	//ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
+	//if err != nil {
+	//	return
+	//}
+	////ioCtlReq.MaxOutputResponse = 4
+	//ioCtlReq.MaxOutputResponse = 16
+
+	//// Send SMB IoCTL Request
+	//ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
+	//if err != nil {
+	//	log.Errorln(err)
+	//	return
+	//}
 	//TODO Check that version matches the one we sent
-	if ioCtlRes.Buffer[0] != 0xbe {
-		log.Errorln(`The remote service binary is reporting an unsupported version of %d and our version if %d.
-        To handle this, either choose a different name for the service and pipe, or remove the existing service
-        and binary with the -clean flag.
-        Future versions might support multiple versions of the psexesvc binary.
-        `, ioCtlRes.Buffer[0], buf[0])
+	switch ver {
+	case PSEXESVC_VER_21:
+		// Need to close the file and reopen negotiation
+		f2.CloseFile()
+		f2, err = session.OpenFileExt(share, pipeName, createOpts)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		buf := make([]byte, 4)
+		buf[0] = PSEXESVC_VER_21
+		ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeTransceive, buf)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		ioCtlReq.MaxOutputResponse = 16
+		// Send SMB IoCTL Request
+		_, err = f2.WriteIoCtlReq(ioCtlReq)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+	case PSEXESVC_VER_22:
+		// The version we sent, so do nothing
+		encrypted = true
+	default:
+		log.Errorln("Unsupported version %d\n", ver)
+		return
 	}
 
-	n, err := f2.WriteFile(proc.Marshal(), 0)
-	if err != nil {
-		log.Errorln(err)
-		return
-	}
-	if n != int(proc.size) {
-		log.Errorln("Did not write entire proc buffer")
-		return
+	if encrypted {
+		// Send proc buffer encrypted
+		ciphertext, err := enc.encrypt(proc.Marshal())
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		// Send size of command
+		binary.LittleEndian.PutUint32(encSizeBuf, uint32(len(ciphertext)))
+		n, err := f2.WriteFile(encSizeBuf, 0)
+		if err != nil {
+			log.Errorln("Failed to send size of command")
+			log.Errorln(err)
+			return
+		}
+		if n != 4 {
+			log.Errorln("Failed to send size of encrypted PROC")
+			return
+		}
+
+		log.Debugln("Trying to send encrypted proc create information")
+		n, err = f2.WriteFile(ciphertext, 0)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		if n != len(ciphertext) {
+			log.Errorln("Did not write entire encrypted proc buffer")
+			return
+		}
+		log.Debugln("Sent encrypted proc create information")
+	} else {
+		n, err := f2.WriteFile(proc.Marshal(), 0)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		if n != int(proc.size) {
+			log.Errorln("Did not write entire proc buffer")
+			return
+		}
 	}
 
 	pipeCreateOpts := smb.NewCreateReqOpts()
 	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileWriteData | smb.FAccMaskFileWriteEA | smb.FAccMaskFileAppendData | smb.FAccMaskFileWriteAttributes | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
 	pipeCreateOpts.ShareAccess |= smb.FileShareDelete
-	pipeCreateOpts.CreateOpts |= smb.FileSynchronousIONonAlert
+	pipeCreateOpts.CreateOpts |= smb.FileSynchronousIONonAlert | smb.FileNonDirectoryFile
 
+	log.Debugln("Trying to create stdin pipe")
 	pipeStdinReq := PipeWaitReq{
 		timeoutSpec: false,
 		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stdin", *pipeName, proc.hostname, proc.pid),
+		name:        fmt.Sprintf("%s-%s-%d-stdin", pipeName, proc.hostname, proc.pid),
 	}
-	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdinReq.Marshal())
+	ioCtlReq, err := f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdinReq.Marshal())
 	if err != nil {
 		log.Errorln(err)
 		return
 	}
 	ioCtlReq.FileId = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	ioCtlReq.MaxOutputResponse = 0
-	ioCtlRes, err = f2.WriteIoCtlReq(ioCtlReq)
+	ioCtlRes, err := f2.WriteIoCtlReq(ioCtlReq)
 	if err != nil { //NOTE Might be trouble with double close if I use this same method for STDERR
 		log.Errorln(err)
 		return
@@ -1402,10 +1041,11 @@ func main() {
 	// Modify options for stdout and stderr pipes
 	pipeCreateOpts.DesiredAccess = smb.FAccMaskFileReadData | smb.FAccMaskFileReadEA | smb.FAccMaskFileReadAttributes | smb.FAccMaskSynchronize | smb.FAccMaskReadControl
 
+	log.Debugln("Trying to create stdout pipe")
 	pipeStdoutReq := PipeWaitReq{
 		timeoutSpec: false,
 		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stdout", *pipeName, proc.hostname, proc.pid),
+		name:        fmt.Sprintf("%s-%s-%d-stdout", pipeName, proc.hostname, proc.pid),
 	}
 	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStdoutReq.Marshal())
 	if err != nil {
@@ -1430,10 +1070,11 @@ func main() {
 	}
 	defer fStdout.CloseFile()
 
+	log.Debugln("Trying to create stderr pipe")
 	pipeStderrReq := PipeWaitReq{
 		timeoutSpec: false,
 		timeout:     0x8000000000000000,
-		name:        fmt.Sprintf("%s-%s-%d-stderr", *pipeName, proc.hostname, proc.pid),
+		name:        fmt.Sprintf("%s-%s-%d-stderr", pipeName, proc.hostname, proc.pid),
 	}
 	ioCtlReq, err = f2.NewIoCTLReq(smb.FsctlPipeWait, pipeStderrReq.Marshal())
 	if err != nil {
@@ -1458,25 +1099,25 @@ func main() {
 		return
 	}
 	defer fStderr.CloseFile()
+	log.Debugln("Created stderr pipe!")
 
 	//7. Continuously read from stdout-pipe until pipe disconnect error.
-	readBuf := make([]byte, 65536)
+	//readBuf := make([]byte, 65536)
 	stdoutStream := &stream{
 		closeChan: make(chan struct{}),
 	}
 	stderrStream := &stream{
 		closeChan: make(chan struct{}),
 	}
-    if enc != nil {
-        log.Noticef("SessionKey: %x\n", enc.key)
-	    go stdoutStream.copyReplaceEncrypted(os.Stdout, fStdout)
-	    go stderrStream.copyReplaceEncrypted(os.Stderr, fStderr)
-	    go copyStdin(fStdin, os.Stdin)
-    } else {
-	    go stdoutStream.copyReplace(os.Stdout, fStdout)
-	    go stderrStream.copyReplace(os.Stderr, fStderr)
-	    go copyStdin(fStdin, os.Stdin)
-    }
+	if encrypted {
+		go stdoutStream.copyReplaceEncrypted(os.Stdout, fStdout)
+		go stderrStream.copyReplaceEncrypted(os.Stderr, fStderr)
+		go copyStdinEncrypted(fStdin, os.Stdin)
+	} else {
+		go stdoutStream.copyReplace(os.Stdout, fStdout)
+		go stderrStream.copyReplace(os.Stderr, fStderr)
+		go copyStdin(fStdin, os.Stdin)
+	}
 	select {
 	case <-quitChan:
 	case <-stdoutStream.closeChan:
@@ -1486,14 +1127,46 @@ func main() {
 		// Wait for both streams to finish
 		<-stdoutStream.closeChan
 	}
+	log.Debugln("Closing all pipes")
 	//8. Close all pipes
 	fStdin.CloseFile()
 	fStdout.CloseFile()
 	fStderr.CloseFile()
 	//9. Read 19032 bytes from PSEXESVC pipe
-	readBuf = make([]byte, 19032)
-	f2.ReadFile(readBuf, 0)
+	if encrypted {
+		data, err := readMultiStep(f2)
+		if err != nil {
+			log.Errorln(err)
+			return
+		}
+		if len(data) > 0 {
+			_, err := enc.decrypt(data)
+			if err != nil {
+				log.Errorln(err)
+				return
+			}
+			//fmt.Printf("Extra data sent at the end:\n%s", plaintext)
+		}
+		if len(data) > 0 {
+			data, err = readMultiStep(f2)
+			if err != nil {
+				log.Errorln(err)
+				return
+			}
+			_, err := enc.decrypt(data)
+			if err != nil {
+				log.Errorln(err)
+				return
+			}
+			//var res process
+			//res.Unmarshal(plaintext, uint32(len(hostId)))
+			//fmt.Printf("Process: %+v\n", res)
+			//fmt.Printf("Extra data sent at the end:\n%x\n", plaintext)
+		}
+	} else {
+		readBuf := make([]byte, 19032)
+		f2.ReadFile(readBuf, 0)
+	}
 	//10. Close PSEXESVC pipe
 	f2.CloseFile()
-
 }
