@@ -1,8 +1,30 @@
+// MIT License
+//
+// # Copyright (c) 2026 Jimmy Fjällid
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 package main
 
 import (
-    "math/rand"
-    "fmt"
+	"fmt"
+	"math/rand"
 )
 
 // From stackoverflow
@@ -11,7 +33,7 @@ const letterBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 // Non-PRNG used here
 // This is only used for avoiding duplicate identifiers
-func GetPsuedoRandString(n int) string {
+func GetPseudoRandString(n int) string {
 	b := make([]byte, n)
 	for i := range b {
 
@@ -21,59 +43,44 @@ func GetPsuedoRandString(n int) string {
 }
 
 func reverse(a []byte) {
-    for i, j := 0, len(a)-1; i < j; i, j = i+1, j-1 {
-	    a[i], a[j] = a[j], a[i]
+	for i, j := 0, len(a)-1; i < j; i, j = i+1, j-1 {
+		a[i], a[j] = a[j], a[i]
 	}
-    return
+	return
 }
 
-func padd(data []byte, blocksize int) []byte {
-    dlen := len(data)
-    var pad []byte
-    diff := dlen % blocksize
-    if diff == 0 {
-        // Add extra block
-        pad = make([]byte, blocksize)
-        for i:= 0; i<blocksize; i++ {
-            pad[i] = byte(blocksize)
-        }
-    } else {
-        paddlen := blocksize - diff
-        pad = make([]byte, paddlen)
-        for i:= 0; i<paddlen; i++ {
-            pad[i] = byte(paddlen)
-        }
-    }
-
-    return append(data, pad...)
+func pkcs7Pad(data []byte, blockSize int) []byte {
+	padding := blockSize - (len(data) % blockSize)
+	padded := make([]byte, len(data)+padding)
+	copy(padded, data)
+	for i := len(data); i < len(padded); i++ {
+		padded[i] = byte(padding)
+	}
+	return padded
 }
 
 func unpadd(data []byte, blocksize int) ([]byte, error) {
-    dlen := len(data)
-    if dlen > 0 {
-        if dlen % blocksize != 0 {
-            err := fmt.Errorf("Datalen is not a multiple of the blocksize")
-            fmt.Println(err)
-            return nil, err
-        }
+	dlen := len(data)
+	if dlen > 0 {
+		if dlen%blocksize != 0 {
+			err := fmt.Errorf("Datalen is not a multiple of the blocksize")
+			return nil, err
+		}
 
-        if data[dlen-1] > byte(blocksize) {
-            err := fmt.Errorf("Invalid or missing padding")
-            fmt.Println(err)
-            return nil, err
-        }
-        padlen := data[dlen-1]
-        for i:= dlen-1; i>dlen-int(padlen)-1; i-- {
-            if data[i] != padlen {
-                err := fmt.Errorf("Invalid or missing padding")
-                fmt.Println(err)
-                return nil, err
-            }
-        }
-        unpadded := make([]byte, len(data)-int(padlen))
-        copy(unpadded, data[:len(unpadded)])
-        //return data[:len(data)-int(padlen)], nil
-        return unpadded, nil
-    }
-    return nil, fmt.Errorf("No data to unpadd")
+		if data[dlen-1] > byte(blocksize) {
+			err := fmt.Errorf("Invalid or missing padding")
+			return nil, err
+		}
+		padlen := data[dlen-1]
+		for i := dlen - 1; i > dlen-int(padlen)-1; i-- {
+			if data[i] != padlen {
+				err := fmt.Errorf("Invalid or missing padding")
+				return nil, err
+			}
+		}
+		unpadded := make([]byte, len(data)-int(padlen))
+		copy(unpadded, data[:len(unpadded)])
+		return unpadded, nil
+	}
+	return nil, fmt.Errorf("No data to unpadd")
 }
